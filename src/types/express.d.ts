@@ -2,8 +2,9 @@ import { Request } from 'express';
 
 export interface AuthenticatedUser {
   uid: string;
-  email?: string;
-  name?: string;
+  email: string;
+  name: string;
+  emailVerified: boolean;
 }
 
 declare global {

@@ -1,8 +1,24 @@
 import { Router, Request, Response } from 'express';
-import { requireAuth } from '../middlewares/auth';
-import { User } from '../models/User';
+import { isAdmin, requireAuth } from '../middlewares/auth';
+import { IUser, User } from '../models/User';
 
 const router = Router();
+
+/** What the app may know about the signed-in account, including a warning or block from the admin. */
+const accountView = (user: IUser, req: Request) => ({
+  _id: user._id,
+  firebaseUid: user.firebaseUid,
+  email: user.email,
+  displayName: user.displayName,
+  photoURL: user.photoURL,
+  provider: user.provider,
+  createdAt: user.createdAt,
+  updatedAt: user.updatedAt,
+  isAdmin: isAdmin(req.user),
+  blocked: user.status === 'blocked',
+  blockReason: user.blockReason,
+  warning: user.warning?.message && !user.warning.seenAt ? { message: user.warning.message, sentAt: user.warning.sentAt } : null,
+});
 
 /**
  * POST /api/auth/sync
@@ -27,16 +43,7 @@ router.post('/sync', requireAuth, async (req: Request, res: Response): Promise<v
 
     res.status(200).json({
       success: true,
-      data: {
-        _id: user._id,
-        firebaseUid: user.firebaseUid,
-        email: user.email,
-        displayName: user.displayName,
-        photoURL: user.photoURL,
-        provider: user.provider,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt,
-      },
+      data: accountView(user, req),
     });
   } catch (error: any) {
     console.error('Error synchronizing user:', error.message || error);
@@ -69,16 +76,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response): Promise<void
 
     res.status(200).json({
       success: true,
-      data: {
-        _id: user._id,
-        firebaseUid: user.firebaseUid,
-        email: user.email,
-        displayName: user.displayName,
-        photoURL: user.photoURL,
-        provider: user.provider,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt,
-      },
+      data: accountView(user, req),
     });
   } catch (error: any) {
     console.error('Error fetching user profile:', error.message || error);

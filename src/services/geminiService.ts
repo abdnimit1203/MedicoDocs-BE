@@ -14,11 +14,25 @@ import { decryptSecret, isKeyVaultReady } from './keyVault';
  * Google counts free quota per model, so when a model is out of quota or
  * overloaded the next one in the list is tried before giving up on a key.
  */
-const MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
-export const SCAN_MODELS = MODELS;
-export const CHAT_MODELS = MODELS;
+// Handwriting needs the strongest reader first.
+export const SCAN_MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+// Chat only looks things up in typed records, so the quickest model goes first.
+export const CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.5-flash'];
+
+/** The model the person picked goes first; the others stay as backups. */
+export const chatModels = (picked: unknown): string[] =>
+  CHAT_MODELS.includes(picked as string) ? [picked as string, ...CHAT_MODELS.filter((m) => m !== picked)] : CHAT_MODELS;
 
 const REQUEST_TIMEOUT_MS = 45_000;
+
+// A model that was overloaded a moment ago usually still is, so it goes to the back of the line.
+const BUSY_MEMORY_MS = 60_000;
+const busyUntil = new Map<string, number>();
+export const quietFirst = (models: string[], now = Date.now()) => {
+  const busy = (m: string) => (busyUntil.get(m) ?? 0) > now;
+  return [...models.filter((m) => !busy(m)), ...models.filter(busy)];
+};
+export const markBusy = (model: string, now = Date.now()) => busyUntil.set(model, now + BUSY_MEMORY_MS);
 
 export type KeySource = 'own' | 'shared';
 export type AiErrorCode =
@@ -58,6 +72,19 @@ export function classifyGeminiError(err: any): FailureKind {
 export function quotaDay(now = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(now);
 }
+
+/** The next midnight Pacific, when Google gives free keys a new day of requests. */
+export function quotaResetsAt(now = new Date()): Date {
+  const today = quotaDay(now);
+  const next = new Date(now);
+  next.setUTCMinutes(0, 0, 0);
+  do next.setUTCHours(next.getUTCHours() + 1);
+  while (quotaDay(next) === today);
+  return next;
+}
+
+/** Google does not report what is left on a key; the only sign is this error, once the day's quota is gone. */
+export const isDailyQuotaError = (err: any) => /PerDay/i.test(String(err?.message || ''));
 
 export function createClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({ apiKey, httpOptions: { timeout: REQUEST_TIMEOUT_MS } });
@@ -109,7 +136,8 @@ export async function runGemini<T>(
   const tryKey = async (apiKey: string, keySource: KeySource): Promise<IGeminiRun<T> | 'quota' | 'busy'> => {
     const ai = createClient(apiKey);
     let reason: 'quota' | 'busy' = 'busy';
-    for (const model of models) {
+    let spentForToday = 0;
+    for (const model of quietFirst(models)) {
       try {
         return { result: await call(ai, model), keySource, model };
       } catch (err: any) {
@@ -127,8 +155,13 @@ export async function runGemini<T>(
         if (kind === 'other') {
           throw new AiError('AI_FAILED', 'The AI could not process this request. Please try again.', 502);
         }
+        if (kind === 'busy') markBusy(model);
         if (kind === 'quota') reason = 'quota';
+        if (isDailyQuotaError(err)) spentForToday++;
       }
+    }
+    if (spentForToday === models.length) {
+      await AiUsage.updateOne({ userId, day: quotaDay() }, { [`${keySource}LimitHit`]: true }, { upsert: true, setDefaultsOnInsert: true });
     }
     return reason;
   };

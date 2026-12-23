@@ -96,6 +96,7 @@ TONE & LANGUAGE
 const MAX_TARGETED_RECORDS = 6;
 const MAX_BROAD_RECORDS = 12;
 const MAX_CONTEXT_CHARS = 12000; // ~3000 tokens at a rough 4 chars/token estimate
+const MAX_BRIEF_RECORDS = 60;
 const MIN_TOKEN_LENGTH = 3;
 
 const BROAD_INTENT_PATTERNS = [
@@ -242,6 +243,13 @@ function serializeRecords(records: IAssistantContextRecord[]): string {
   return records.map((r, i) => serializeRecord(r, i)).join('\n\n---\n\n');
 }
 
+/** One line for a record that is not shown in full, so nothing saved is invisible to the assistant. */
+function briefRecord(r: IAssistantContextRecord, index: number): string {
+  const items = r.documentType === 'test_report' ? (r.testResults ?? []).map((t) => t.parameter) : (r.medicines ?? []).map((m) => m.name);
+  const about = [r.patientName, r.testName || r.doctorName, items.slice(0, 12).join(', ')].filter(Boolean).join('; ');
+  return `[R${index + 1}] ${recordDate(r) || 'undated'} ${r.documentType === 'test_report' ? 'test report' : 'prescription'}: ${about}`;
+}
+
 const contextSize = (records: IAssistantContextRecord[]) => serializeRecords(records).length;
 
 interface ISelectionResult {
@@ -340,9 +348,13 @@ export function prepareChat(request: IChatRequest, records: IAssistantContextRec
   const previousQuestion = [...history].reverse().find((t) => t.role === 'user')?.text ?? '';
   const { selected, totalAvailable, wasLimited } = selectRelevantRecords(`${question} ${previousQuestion}`.trim(), records);
 
-  const note = wasLimited
-    ? `\n\n(CONTEXT NOTE: Showing ${selected.length} of ${totalAvailable} total stored record(s) — the ones most relevant/recent to this question.)`
-    : '';
+  const others = wasLimited || selected.length < totalAvailable ? records.filter((r) => !selected.includes(r)).slice(0, MAX_BRIEF_RECORDS) : [];
+  const note =
+    others.length > 0
+      ? `\n\nOTHER RECORDS, IN BRIEF (names only; for doses or results not shown here, name the record so the user can open it):\n${others
+          .map((r, i) => briefRecord(r, selected.length + i))
+          .join('\n')}\n\n(CONTEXT NOTE: ${selected.length} of ${totalAvailable} stored records are shown in full.)`
+      : '';
   const recordBlock =
     selected.length > 0
       ? `USER'S MEDICODOCS RECORDS:\n\n${serializeRecords(selected)}${note}`
@@ -362,26 +374,83 @@ export function prepareChat(request: IChatRequest, records: IAssistantContextRec
       { role: 'user' as const, parts: [{ text: mask(`${recordBlock}\n\nUSER'S QUESTION: ${question}`) + languageRule }] },
     ],
     aliases,
-    sources: buildSources(selected),
+    sources: buildSources([...selected, ...others]),
     recordCount: totalAvailable,
   };
+}
+
+export interface IAnswerChunk {
+  text?: string;
+  usageMetadata?: { totalTokenCount?: number };
+}
+
+const FIRST_WORDS_MS = 12_000;
+const NEXT_WORDS_MS = 20_000;
+
+/**
+ * Waits for the first words before handing the stream over, so a model that has
+ * gone quiet is dropped for the next one instead of keeping the reader waiting.
+ * After that, only silence ends the answer, not its length.
+ */
+export async function startStream(
+  open: (signal: AbortSignal) => Promise<AsyncGenerator<IAnswerChunk>>,
+  userAbort: AbortSignal,
+  firstMs = FIRST_WORDS_MS,
+  nextMs = NEXT_WORDS_MS
+): Promise<AsyncGenerator<IAnswerChunk>> {
+  const quiet = new AbortController();
+  const signal = AbortSignal.any([userAbort, quiet.signal]);
+  let timer: NodeJS.Timeout | undefined;
+  const within = <T>(work: Promise<T>, ms: number): Promise<T> =>
+    Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('The model timed out.'));
+          quiet.abort();
+        }, ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+
+  const opening = (async () => {
+    const stream = await open(signal);
+    let first = await stream.next();
+    while (!first.done && !first.value.text) first = await stream.next();
+    if (first.done) throw new Error('The model timed out without an answer.');
+    return { stream, first: first.value };
+  })();
+  const { stream, first } = await within(opening, firstMs);
+
+  return (async function* () {
+    yield first;
+    for (;;) {
+      const next = await within(stream.next(), nextMs);
+      if (next.done) return;
+      yield next.value;
+    }
+  })();
 }
 
 /** Starts a streamed answer. Rejects with an AiError if no key/model could take the request. */
 export function streamAnswer(
   userId: string,
   chat: IPreparedChat,
-  abortSignal: AbortSignal
-): Promise<IGeminiRun<AsyncGenerator<{ text?: string }>>> {
+  abortSignal: AbortSignal,
+  models = CHAT_MODELS
+): Promise<IGeminiRun<AsyncGenerator<IAnswerChunk>>> {
   return runGemini(
     userId,
-    CHAT_MODELS,
+    models,
     (ai, model) =>
-      ai.models.generateContentStream({
-        model,
-        contents: chat.contents,
-        config: { systemInstruction: chat.systemInstruction, abortSignal },
-      }),
+      startStream(
+        (signal) =>
+          ai.models.generateContentStream({
+            model,
+            contents: chat.contents,
+            config: { systemInstruction: chat.systemInstruction, abortSignal: signal, httpOptions: { timeout: 180_000 } },
+          }),
+        abortSignal
+      ),
     abortSignal
   );
 }

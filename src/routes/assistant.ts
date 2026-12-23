@@ -10,7 +10,7 @@ import {
   prepareChat,
   streamAnswer,
 } from '../services/assistantService';
-import { sendAiError } from '../services/geminiService';
+import { chatModels, markBusy, sendAiError } from '../services/geminiService';
 
 const router = Router();
 
@@ -60,7 +60,7 @@ async function readChat(req: Request, res: Response): Promise<IPreparedChat | nu
 /**
  * POST /api/assistant/stream
  * Answers from the user's own records, streamed as one JSON object per line:
- *   {type:'meta', sources, people, recordCount} → {type:'delta', text}… → {type:'done', keySource}
+ *   {type:'meta', sources, people, recordCount} → {type:'delta', text}… ('restart' = forget the text so far) → {type:'done', keySource, model, tokens}
  * Nothing about the conversation is stored on the server.
  */
 router.post('/stream', async (req: Request, res: Response): Promise<void> => {
@@ -71,7 +71,8 @@ router.post('/stream', async (req: Request, res: Response): Promise<void> => {
     const chat = await readChat(req, res);
     if (!chat) return;
 
-    const { result: stream, keySource } = await streamAnswer(req.user!.uid, chat, abort.signal);
+    const models = chatModels(req.body.model);
+    let run = await streamAnswer(req.user!.uid, chat, abort.signal, models);
 
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-transform');
@@ -79,10 +80,26 @@ router.post('/stream', async (req: Request, res: Response): Promise<void> => {
     const send = (event: object) => res.write(`${JSON.stringify(event)}\n`);
 
     send({ type: 'meta', sources: chat.sources, people: chat.aliases, recordCount: chat.recordCount });
-    for await (const chunk of stream) {
-      if (chunk.text) send({ type: 'delta', text: chunk.text });
+    let tokens = 0;
+    const relay = async () => {
+      for await (const chunk of run.result) {
+        // Google repeats the running total, so the last one is the whole cost.
+        tokens = chunk.usageMetadata?.totalTokenCount ?? tokens;
+        if (chunk.text) send({ type: 'delta', text: chunk.text });
+      }
+    };
+    try {
+      await relay();
+    } catch (error: any) {
+      if (abort.signal.aborted) throw error;
+      // Google dropped the answer halfway. Start it again, once, on another model.
+      console.error(`[AI] ${run.model} stopped halfway, starting again`);
+      markBusy(run.model);
+      run = await streamAnswer(req.user!.uid, chat, abort.signal, models.filter((m) => m !== run.model));
+      send({ type: 'restart' });
+      await relay();
     }
-    send({ type: 'done', keySource });
+    send({ type: 'done', keySource: run.keySource, model: run.model, tokens });
     res.end();
   } catch (error: any) {
     if (abort.signal.aborted) return; // The user pressed stop or closed the page.

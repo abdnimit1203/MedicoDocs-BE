@@ -4,7 +4,7 @@ import { env } from '../config/env';
 import { requireAuth } from '../middlewares/auth';
 import { AiUsage } from '../models/AiUsage';
 import { UserApiKey } from '../models/UserApiKey';
-import { classifyGeminiError, createClient, quotaDay } from '../services/geminiService';
+import { classifyGeminiError, createClient, quotaDay, quotaResetsAt } from '../services/geminiService';
 import { encryptSecret, isKeyVaultReady } from '../services/keyVault';
 
 const router = Router();
@@ -23,6 +23,9 @@ async function aiSettings(userId: string) {
       shared: usage?.shared ?? 0,
       sharedLimit: env.SHARED_AI_DAILY_LIMIT,
       own: usage?.own ?? 0,
+      sharedLimitHit: usage?.sharedLimitHit ?? false,
+      ownLimitHit: usage?.ownLimitHit ?? false,
+      resetsAt: quotaResetsAt(),
     },
   };
 }
@@ -77,6 +80,7 @@ router.put('/ai-key', saveKeyLimiter, async (req: Request, res: Response): Promi
       { ...encryptSecret(apiKey, userId), last4: apiKey.slice(-4), status: 'active' },
       { upsert: true, setDefaultsOnInsert: true }
     );
+    await AiUsage.updateOne({ userId, day: quotaDay() }, { own: 0, ownLimitHit: false });
     res.json({ success: true, data: await aiSettings(userId) });
   } catch (err: any) {
     console.error('Error saving user API key:', err?.message);

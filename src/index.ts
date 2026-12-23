@@ -11,6 +11,9 @@ import authRouter from './routes/auth';
 import recordsRouter from './routes/records';
 import assistantRouter from './routes/assistant';
 import settingsRouter from './routes/settings';
+import medicinesRouter from './routes/medicines';
+import accountRouter from './routes/account';
+import adminRouter from './routes/admin';
 
 const app: Express = express();
 app.set('trust proxy', 1);
@@ -96,6 +99,9 @@ app.use('/api/auth', authRouter);
 app.use('/api/records', recordsRouter);
 app.use('/api/assistant', assistantRouter);
 app.use('/api/settings', settingsRouter);
+app.use('/api/medicines', medicinesRouter);
+app.use('/api/account', accountRouter);
+app.use('/api/admin', adminRouter);
 
 // Centralized error handling
 app.use(errorHandler);

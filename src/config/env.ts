@@ -20,6 +20,10 @@ export const env = {
   KEY_ENCRYPTION_SECRET: process.env.KEY_ENCRYPTION_SECRET || '',
   // Requests per user per day on the shared key, so one person can't use it all up.
   SHARED_AI_DAILY_LIMIT: positiveInt(process.env.SHARED_AI_DAILY_LIMIT, 30),
+  // Photos one person may upload per day.
+  DAILY_UPLOAD_LIMIT: positiveInt(process.env.DAILY_UPLOAD_LIMIT, 100),
+  // Who may open the admin dashboard: verified sign-in emails, separated by commas.
+  ADMIN_EMAILS: (process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
   IMAGEKIT_URL_ENDPOINT:
     process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT || process.env.IMAGEKIT_URL_ENDPOINT || '',
 };

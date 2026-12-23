@@ -2,9 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { env } from '../src/config/env';
+import { isAdmin } from '../src/middlewares/auth';
+import { recentDays, warningSigns } from '../src/services/adminStats';
+import { isPhoto } from '../src/services/imageStore';
 import { isOwnImageUrl } from '../src/services/aiService';
-import { prepareChat } from '../src/services/assistantService';
-import { classifyGeminiError, quotaDay } from '../src/services/geminiService';
+import { prepareChat, startStream } from '../src/services/assistantService';
+import { chatModels, classifyGeminiError, isDailyQuotaError, markBusy, quietFirst, quotaDay, quotaResetsAt } from '../src/services/geminiService';
+import { findMedicine } from '../src/services/medicineInfo';
 import { decryptSecret, encryptSecret } from '../src/services/keyVault';
 import { buildAliases, maskNames, revealNames } from '../src/services/nameMask';
 
@@ -72,7 +76,9 @@ test('nothing sent to Google contains a patient name', () => {
   assert.ok(!/naznin|tanvir/i.test(sent));
   assert.match(sent, /Losectil/);
   assert.match(sent, /Answer in Bangla/);
-  assert.ok(chat.sources.length <= 6);
+  // Six in full, the rest as one line each.
+  assert.equal(sent.match(/Prescription — Date/g)?.length, 6);
+  assert.equal(chat.sources.length, 20);
   assert.equal(chat.sources[0].ref, 'R1');
 });
 
@@ -85,4 +91,70 @@ test('Bangla family words find that person when the history is long', () => {
   }));
   const chat = prepareChat({ question: 'আম্মুর ওষুধ কী কী?', history: [], language: 'auto' }, records);
   assert.equal(chat.sources[0].recordId, 'id19');
+});
+
+test('the daily limit resets at midnight Pacific, in winter and summer', () => {
+  assert.equal(quotaResetsAt(new Date('2026-12-24T03:20:00Z')).toISOString(), '2026-12-24T08:00:00.000Z');
+  assert.equal(quotaResetsAt(new Date('2026-07-10T09:20:00Z')).toISOString(), '2026-07-11T07:00:00.000Z');
+  assert.equal(isDailyQuotaError({ message: '"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"' }), true);
+  assert.equal(isDailyQuotaError({ message: '"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"' }), false);
+});
+
+test('medicines are matched by exact brand name only', () => {
+  assert.equal(findMedicine('Napa')?.generic, 'Paracetamol');
+  assert.equal(findMedicine('Tab. Napa 500 mg')?.generic, 'Paracetamol');
+  assert.equal(findMedicine('Cap. Seclo')?.generic, 'Omeprazole');
+  assert.equal(findMedicine('Tab. Sergel 20')?.generic, 'Esomeprazole');
+  // Sold as an antibiotic and as a painkiller under one name, so neither is shown.
+  for (const unknown of ['Vib', 'Napaa', 'Tab.', '', '[Unclear - verify manually]', 'constructor']) assert.equal(findMedicine(unknown), null);
+});
+
+test('a silent model is dropped, and a long answer is not', async () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const user = new AbortController().signal;
+  async function* silent() { await wait(200); yield { text: 'late' }; }
+  await assert.rejects(startStream(async () => silent(), user, 30, 30), (err) => classifyGeminiError(err) === 'busy');
+
+  async function* slowButAlive() { for (const text of ['a', 'b', 'c', 'd']) { await wait(20); yield { text }; } }
+  let answer = '';
+  for await (const chunk of await startStream(async () => slowButAlive(), user, 60, 60)) answer += chunk.text;
+  assert.equal(answer, 'abcd');
+
+  markBusy('x', 1000);
+  assert.deepEqual(quietFirst(['x', 'y'], 2000), ['y', 'x']);
+  assert.deepEqual(quietFirst(['x', 'y'], 70_000), ['x', 'y']);
+});
+
+test('every saved record reaches the assistant, at least in brief', () => {
+  const records = Array.from({ length: 30 }, (_, i) => ({ _id: `r${i}`, documentType: 'prescription', patientName: 'Rahima Khatun', doctorName: `Dr. No${i}`, visitDate: '2026-01-01', medicines: [{ name: `Med${i}` }] }));
+  const chat = prepareChat({ question: 'Med29?', history: [], language: 'en' }, records);
+  const sent = JSON.stringify(chat.contents);
+  for (let i = 0; i < 30; i++) assert.ok(sent.includes(`Med${i}`), `Med${i} missing`);
+  assert.ok(!sent.includes('Rahima'));
+  assert.equal(chat.sources.length, 30);
+  assert.equal(chat.sources[0].recordId, 'r29');
+});
+
+test('only a verified admin email opens the admin side', () => {
+  env.ADMIN_EMAILS = ['boss@example.com'];
+  const user = { uid: 'u', name: '', email: 'Boss@example.com', emailVerified: true };
+  assert.equal(isAdmin(user), true);
+  assert.equal(isAdmin({ ...user, emailVerified: false }), false);
+  assert.equal(isAdmin({ ...user, email: 'other@example.com' }), false);
+  env.ADMIN_EMAILS = [];
+  assert.equal(isAdmin({ ...user, email: '' }), false);
+});
+
+test('normal use raises no warning signs, heavy use does', () => {
+  const normal = { records: 40, recordsToday: 5, photos: 45, photoBytes: 3e7, uploadsToday: 6, aiToday: 20, daysAtLimit: 1 };
+  assert.deepEqual(warningSigns(normal, 30), []);
+  assert.equal(warningSigns({ ...normal, records: 2, photos: 400, photoBytes: 5e8, aiToday: 900, daysAtLimit: 6 }, 30).length, 4);
+  assert.deepEqual(recentDays(3, new Date('2026-03-09T12:00:00Z')), ['2026-03-07', '2026-03-08', '2026-03-09']);
+});
+
+test('uploads take photos only, and the model choice cannot be made up', () => {
+  assert.equal(isPhoto('data:image/jpeg;base64,AAAA'), true);
+  for (const bad of ['https://evil.example/a.jpg', 'data:text/html;base64,AAAA', 'data:image/svg+xml;base64,AAAA', 42, undefined]) assert.equal(isPhoto(bad), false);
+  assert.equal(chatModels('gemini-3.6-flash')[0], 'gemini-3.6-flash');
+  assert.deepEqual(chatModels('expensive-model'), chatModels(undefined));
 });

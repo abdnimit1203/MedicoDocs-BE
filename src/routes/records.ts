@@ -1,9 +1,12 @@
 import { Router, Request, Response } from 'express';
-import ImageKit from 'imagekit';
+import { env } from '../config/env';
 import { requireAuth } from '../middlewares/auth';
+import { AiUsage } from '../models/AiUsage';
 import { MedicalRecord } from '../models/MedicalRecord';
+import { User } from '../models/User';
 import { analyzePrescriptionImage, analyzeTestReportImage } from '../services/aiService';
-import { sendAiError } from '../services/geminiService';
+import { quotaDay, sendAiError } from '../services/geminiService';
+import { getImageKit, isPhoto, uploadPhoto } from '../services/imageStore';
 
 const router = Router();
 
@@ -78,82 +81,34 @@ router.post('/analyze-test-report', async (req: Request, res: Response): Promise
 });
 
 /**
- * Helper to initialize ImageKit SDK using environment variables
- */
-function getImageKit(): ImageKit | null {
-  const publicKey = process.env.NEXT_PUBLIC_IMAGEKIT_PUBLIC_KEY || process.env.IMAGEKIT_PUBLIC_KEY || '';
-  const privateKey = process.env.IMAGEKIT_PRIVATE_KEY || '';
-  const urlEndpoint = process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT || process.env.IMAGEKIT_URL_ENDPOINT || '';
-
-  if (!publicKey || !privateKey || !urlEndpoint) {
-    return null;
-  }
-
-  return new ImageKit({
-    publicKey,
-    privateKey,
-    urlEndpoint,
-  });
-}
-
-/**
- * GET /api/records/imagekit-auth
- * Generate secure authentication signature for client-side ImageKit upload
- */
-router.get('/imagekit-auth', (req: Request, res: Response): void => {
-  try {
-    const ik = getImageKit();
-    if (!ik) {
-      res.status(503).json({
-        success: false,
-        error: { message: 'ImageKit credentials not configured on server.' },
-      });
-      return;
-    }
-
-    const authParams = ik.getAuthenticationParameters();
-    res.json({
-      success: true,
-      data: authParams,
-    });
-  } catch (error: any) {
-    console.error('Error generating ImageKit auth parameters:', error.message || error);
-    res.status(500).json({
-      success: false,
-      error: { message: 'Failed to generate ImageKit authentication parameters.' },
-    });
-  }
-});
-
-/**
  * POST /api/records/upload-image
  * Backend-assisted ImageKit base64 image upload fallback
  */
 router.post('/upload-image', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { file, fileName } = req.body;
-    if (!file) {
-      res.status(400).json({
-        success: false,
-        error: { message: 'Base64 image string is required.' },
-      });
+    const userId = req.user!.uid;
+    const { file } = req.body;
+    if (!isPhoto(file)) {
+      res.status(400).json({ success: false, error: { message: 'Please choose a JPG or PNG photo.' } });
       return;
     }
 
     const ik = getImageKit();
     if (!ik) {
-      res.status(503).json({
-        success: false,
-        error: { message: 'ImageKit credentials not configured on server.' },
-      });
+      res.status(503).json({ success: false, error: { message: 'Photo storage is not set up on the server.' } });
       return;
     }
 
-    const uploadResponse = await ik.upload({
-      file,
-      fileName: fileName || `medical_doc_${Date.now()}.jpg`,
-      folder: `/medicodocs/user_${req.user!.uid}`,
-    });
+    const today = { userId, day: quotaDay() };
+    const { uploads } = await AiUsage.findOneAndUpdate(today, { $inc: { uploads: 1 } }, { new: true, upsert: true, setDefaultsOnInsert: true });
+    if (uploads > env.DAILY_UPLOAD_LIMIT) {
+      await AiUsage.updateOne(today, { $inc: { uploads: -1 } });
+      res.status(429).json({ success: false, error: { message: `You can upload ${env.DAILY_UPLOAD_LIMIT} photos a day. Please try again tomorrow.` } });
+      return;
+    }
+
+    const uploadResponse = await uploadPhoto(ik, userId, file);
+    await User.updateOne({ firebaseUid: userId }, { $inc: { photoCount: 1, photoBytes: uploadResponse.size || 0 } });
 
     res.json({
       success: true,

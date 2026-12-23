@@ -6,6 +6,14 @@ export interface IUser extends Document {
   displayName: string;
   photoURL: string;
   provider: string;
+  /** Blocked people can still read, download and delete their own records, but nothing else. */
+  status: 'active' | 'blocked';
+  blockReason: string;
+  warning?: { message?: string; sentAt?: Date; seenAt?: Date | null };
+  lastActiveAt?: Date;
+  photoCount: number;
+  photoBytes: number;
+  photosCountedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -39,6 +47,17 @@ const UserSchema = new Schema<IUser>(
       trim: true,
       default: 'password',
     },
+    status: { type: String, enum: ['active', 'blocked'], default: 'active' },
+    blockReason: { type: String, default: '' },
+    warning: {
+      message: { type: String },
+      sentAt: { type: Date },
+      seenAt: { type: Date },
+    },
+    lastActiveAt: { type: Date },
+    photoCount: { type: Number, default: 0 },
+    photoBytes: { type: Number, default: 0 },
+    photosCountedAt: { type: Date },
   },
   {
     timestamps: true,

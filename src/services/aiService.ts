@@ -183,7 +183,8 @@ CRITICAL SAFETY & ACCURACY RULES:
    - frequency: copy the schedule as written, e.g. "1+0+1".
    - duration and instructions: as written, e.g. "7 days", "after food".
    If a detail is not on the paper, use an empty string. If it is there but you cannot read it, use "[Unclear - verify manually]".
-6. Extract doctor name, specialty, clinic/hospital, dates, and clinical notes/diagnosis.
+6. Extract doctor name, specialty, clinic/hospital and dates.
+7. clinicalNotes: everything else the doctor wrote, one point per line, each starting with its heading, e.g. "Complaints: Fever 3 days", "Examination: BP 150/90", "Diagnosis: ...", "Tests: CBC", "Advice: ...". Leave out headings that are not on the paper, and do not repeat the medicines.
 
 Parse the image and return the structured JSON data strictly matching the requested schema.`;
 
