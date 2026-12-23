@@ -1,10 +1,9 @@
 import { Router, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { env } from '../config/env';
 import { requireAuth } from '../middlewares/auth';
 import { AiUsage } from '../models/AiUsage';
 import { UserApiKey } from '../models/UserApiKey';
-import { classifyGeminiError, createClient, quotaDay, quotaResetsAt } from '../services/geminiService';
+import { classifyGeminiError, createClient, quotaDay, quotaResetsAt, sharedLimitFor } from '../services/geminiService';
 import { encryptSecret, isKeyVaultReady } from '../services/keyVault';
 
 const router = Router();
@@ -12,16 +11,17 @@ router.use(requireAuth);
 
 /** What the browser may know about a saved key. The key itself is write-only. */
 async function aiSettings(userId: string) {
-  const [saved, usage] = await Promise.all([
+  const [saved, usage, sharedLimit] = await Promise.all([
     UserApiKey.findOne({ userId }),
     AiUsage.findOne({ userId, day: quotaDay() }),
+    sharedLimitFor(userId),
   ]);
   return {
     canSaveKey: isKeyVaultReady(),
     ownKey: saved ? { last4: saved.last4, status: saved.status, savedAt: saved.updatedAt } : null,
     usage: {
       shared: usage?.shared ?? 0,
-      sharedLimit: env.SHARED_AI_DAILY_LIMIT,
+      sharedLimit,
       own: usage?.own ?? 0,
       sharedLimitHit: usage?.sharedLimitHit ?? false,
       ownLimitHit: usage?.ownLimitHit ?? false,

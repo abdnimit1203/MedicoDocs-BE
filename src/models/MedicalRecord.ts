@@ -15,6 +15,8 @@ export type DocumentType = "visit" | "prescription" | "test_report";
 export interface IImageRef {
   url?: string;
   thumbnail?: string;
+  /** ImageKit's id for the file. Missing on photos saved before it was kept. */
+  fileId?: string;
   dimensions?: {
     width?: number;
     height?: number;
@@ -144,6 +146,7 @@ const MedicalRecordSchema = new Schema<IMedicalRecord>(
     imageRef: {
       url: { type: String, default: "" },
       thumbnail: { type: String, default: "" },
+      fileId: { type: String },
       dimensions: {
         width: { type: Number, default: 0 },
         height: { type: Number, default: 0 },

@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { isAdmin, requireAuth } from '../middlewares/auth';
 import { IUser, User } from '../models/User';
+import { adminPath } from '../services/adminDoor';
 
 const router = Router();
 
@@ -17,7 +18,13 @@ const accountView = (user: IUser, req: Request) => ({
   isAdmin: isAdmin(req.user),
   blocked: user.status === 'blocked',
   blockReason: user.blockReason,
-  warning: user.warning?.message && !user.warning.seenAt ? { message: user.warning.message, sentAt: user.warning.sentAt } : null,
+  // Only admins are told where the admin page is.
+  adminPath: isAdmin(req.user) ? adminPath() : null,
+  photoBytes: user.photoBytes ?? 0,
+  notice:
+    user.notice?.message && !user.notice.answer
+      ? { kind: user.notice.kind ?? 'warning', message: user.notice.message, sentAt: user.notice.sentAt }
+      : null,
 });
 
 /**
@@ -37,7 +44,8 @@ router.post('/sync', requireAuth, async (req: Request, res: Response): Promise<v
     );
     const user = await User.findOneAndUpdate(
       { firebaseUid },
-      { $set: update },
+      // A new account has no photos, so its count is right from the start.
+      { $set: update, $setOnInsert: { photosCountedAt: new Date() } },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
 
@@ -70,6 +78,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response): Promise<void
         displayName: req.user!.name || '',
         photoURL: '',
         provider: 'firebase',
+        photosCountedAt: new Date(),
       });
       await user.save();
     }

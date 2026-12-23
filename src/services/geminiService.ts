@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { env } from '../config/env';
 import { AiUsage } from '../models/AiUsage';
+import { User } from '../models/User';
 import { UserApiKey } from '../models/UserApiKey';
 import { decryptSecret, isKeyVaultReady } from './keyVault';
 
@@ -99,6 +100,12 @@ async function countUse(userId: string, source: KeySource, amount: 1 | -1): Prom
   return usage[source];
 }
 
+/** Shared requests per day for this person: the normal limit, unless an admin set another. */
+export async function sharedLimitFor(userId: string): Promise<number> {
+  const user = await User.findOne({ firebaseUid: userId }).select('aiLimit').lean();
+  return user?.aiLimit ?? env.SHARED_AI_DAILY_LIMIT;
+}
+
 async function loadOwnKey(userId: string): Promise<string | null> {
   if (!isKeyVaultReady()) return null;
   const saved = await UserApiKey.findOne({ userId }).select('+ciphertext +iv +tag');
@@ -181,15 +188,18 @@ export async function runGemini<T>(
   }
 
   // Reserve first, refund on failure: two parallel requests can't both slip past the allowance.
+  const limit = await sharedLimitFor(userId);
   const used = await countUse(userId, 'shared', 1);
   let succeeded = false;
   try {
-    if (used > env.SHARED_AI_DAILY_LIMIT) {
+    if (used > limit) {
       throw ownKey
         ? new AiError('OWN_KEY_LIMIT', 'Your API key and your shared allowance are both used up for now. Try again later.', 429)
         : new AiError(
             'DAILY_ALLOWANCE',
-            `You have used today's ${env.SHARED_AI_DAILY_LIMIT} shared AI requests. Add your own free Google key to keep going.`,
+            limit === 0
+              ? 'The shared AI key is switched off for your account. Add your own free Google key to use the AI.'
+              : `You have used today's ${limit} shared AI requests. Add your own free Google key to keep going.`,
             429
           );
     }

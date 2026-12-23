@@ -1,12 +1,13 @@
 import { Router, Request, Response } from 'express';
+import { isValidObjectId } from 'mongoose';
 import { env } from '../config/env';
 import { requireAuth } from '../middlewares/auth';
 import { AiUsage } from '../models/AiUsage';
-import { MedicalRecord } from '../models/MedicalRecord';
+import { IImageRef, MedicalRecord } from '../models/MedicalRecord';
 import { User } from '../models/User';
 import { analyzePrescriptionImage, analyzeTestReportImage } from '../services/aiService';
 import { quotaDay, sendAiError } from '../services/geminiService';
-import { getImageKit, isPhoto, uploadPhoto } from '../services/imageStore';
+import { deletePhoto, getImageKit, isPhoto, uploadPhoto } from '../services/imageStore';
 
 const router = Router();
 
@@ -115,6 +116,7 @@ router.post('/upload-image', async (req: Request, res: Response): Promise<void> 
       data: {
         url: uploadResponse.url,
         thumbnail: uploadResponse.thumbnailUrl || uploadResponse.url,
+        fileId: uploadResponse.fileId,
         dimensions: {
           width: uploadResponse.width || 0,
           height: uploadResponse.height || 0,
@@ -127,6 +129,57 @@ router.post('/upload-image', async (req: Request, res: Response): Promise<void> 
       success: false,
       error: { message: 'Failed to upload image to ImageKit.' },
     });
+  }
+});
+
+/** Deletes a photo that no record needs any more. The record is already saved, so a failure is only logged. */
+async function cleanUpPhoto(userId: string, image?: IImageRef | null) {
+  try {
+    await deletePhoto(userId, image);
+  } catch (err: any) {
+    console.error('Could not delete an unused photo:', err?.message);
+  }
+}
+
+/**
+ * DELETE /api/records/photos/unsaved
+ * Drops a photo that was uploaded but never saved with a record.
+ */
+router.delete('/photos/unsaved', async (req: Request, res: Response): Promise<void> => {
+  const { url, fileId } = req.body ?? {};
+  if (typeof url === 'string') await cleanUpPhoto(req.user!.uid, { url, fileId: typeof fileId === 'string' ? fileId : undefined });
+  res.json({ success: true });
+});
+
+/**
+ * DELETE /api/records/photos
+ * Deletes the photos of the given records for good. The typed text stays.
+ */
+router.delete('/photos', async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.uid;
+  const ids = req.body?.recordIds;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 20 || !ids.every((id) => typeof id === 'string' && isValidObjectId(id))) {
+    res.status(400).json({ success: false, error: { message: 'Please choose up to 20 records.' } });
+    return;
+  }
+  try {
+    const records = await MedicalRecord.find({ _id: { $in: ids }, userId, 'imageRef.url': { $nin: ['', null] } }).select('imageRef');
+    const results = await Promise.allSettled(
+      records.map(async (record) => {
+        const freed = await deletePhoto(userId, record.imageRef, record._id);
+        await MedicalRecord.updateOne({ _id: record._id, userId }, { $set: { imageRef: { url: '', thumbnail: '' } } });
+        return freed;
+      })
+    );
+    const done = results.filter((r): r is PromiseFulfilledResult<number> => r.status === 'fulfilled');
+    if (done.length < results.length) console.error(`Could not delete ${results.length - done.length} photos.`);
+    res.json({
+      success: true,
+      data: { deleted: done.length, failed: results.length - done.length, freedBytes: done.reduce((sum, r) => sum + r.value, 0) },
+    });
+  } catch (error: any) {
+    console.error('Error deleting photos:', error.message || error);
+    res.status(500).json({ success: false, error: { message: 'Failed to delete the photos.' } });
   }
 });
 
@@ -371,6 +424,7 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
     if (followUpDate !== undefined) updateFields.followUpDate = followUpDate ? new Date(followUpDate) : null;
     if (testResults !== undefined) updateFields.testResults = Array.isArray(testResults) ? testResults : [];
 
+    const before = imageRef === undefined ? null : await MedicalRecord.findOne({ _id: req.params.id, userId }).select('imageRef').lean();
     const record = await MedicalRecord.findOneAndUpdate(
       { _id: req.params.id, userId },
       { $set: updateFields },
@@ -384,6 +438,8 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
       });
       return;
     }
+
+    if (before?.imageRef?.url && before.imageRef.url !== record.imageRef?.url) await cleanUpPhoto(userId, before.imageRef);
 
     res.json({
       success: true,
@@ -413,6 +469,8 @@ router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
       });
       return;
     }
+
+    await cleanUpPhoto(userId, record.imageRef);
 
     res.json({
       success: true,

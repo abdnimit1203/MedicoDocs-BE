@@ -1,106 +1,79 @@
-# 🏥 MedicoDocs — Backend API
+# MedicoDocs: backend API
 
-> **MedicoDocs Backend** is a high-performance Express & TypeScript API powering personal and family medical record management, user synchronization, ImageKit CDN integration, and Gemini AI prescription & test-report intelligence.
+The API behind [MedicoDocs](https://medicodocs-ab.vercel.app), a free app that keeps a family's prescriptions and lab reports typed out, searchable and ready for the next doctor. The website is in [MedicoDocs-FE](https://github.com/abdnimit1203/MedicoDocs-FE).
 
----
+Built with Express, TypeScript, MongoDB (Mongoose), Firebase Admin, ImageKit and Google Gemini (`@google/genai`).
 
-## 🚀 Live Demo & Deployment
+## What it does
 
-* **Live API Server:** `[Coming Soon / Live Link Placeholder]`
-* **Frontend Repository:** [https://github.com/abdnimit1203/MedicoDocs-FE](https://github.com/abdnimit1203/MedicoDocs-FE)
-* **Backend Repository:** [https://github.com/abdnimit1203/MedicoDocs-BE](https://github.com/abdnimit1203/MedicoDocs-BE)
+- **Sign-in:** checks the Firebase token on every protected route. People only reach their own records.
+- **Reading photos:** Gemini turns a photo of a prescription or lab report into typed medicines or results. Nothing is saved until the person has checked it.
+- **AI chat:** answers questions from the person's own records, streams the answer and names the record it came from. Saved patient names are replaced with codes before anything goes to Google. If one model is busy, another takes over.
+- **Own AI key:** people can save their own Gemini key. It is encrypted with AES-256-GCM, tied to their account, and never sent back to a browser. Without one they share the server's key, up to a daily limit.
+- **Medicine lookup:** matches brand names to their generic name from a bundled open list (`src/data`, MIT licence).
+- **Photos:** stored in ImageKit under `/medicodocs/user_<id>`. Deleting a record, or replacing its photo, deletes the file too. A photo can also be deleted while its typed text stays.
+- **Admin:** usage and space per person, messages they answer with yes or no, AI limits, and blocking. The admin sees how much people use, never what is in their records.
 
----
-
-## 🌟 Key Features
-
-* 🔐 **Firebase Admin Authentication Middleware:** Decodes and verifies Firebase Bearer JWT tokens on every protected route. Strictly isolates user records by `userId`.
-* 🤖 **Gemini AI Intelligence Service:** Powered by Google Gen AI SDK (`@google/genai` with `gemini-3.6-flash`). Features structured JSON schema definitions for:
-  * Medical Prescriptions (`analyzePrescriptionImage`) — including a structured `medicines[]` array (name, strength, frequency, duration, instructions)
-  * Diagnostic Test Reports (`analyzeTestReportImage`)
-* 💬 **AI Medical Assistant:** `POST /api/assistant/chat` answers natural-language questions (English/Bangla/mixed) grounded **only** in the authenticated user's own stored records. Simple keyword-based relevance scoring selects just the records relevant to each question (with a token/record budget) instead of dumping full history into every prompt — no vector DB, no chat history persisted on the server. Answers stream, cite the record they came from, and saved patient names are replaced with codes before anything goes to Google. Hard safety rules prevent inventing facts, treating uncertain/unreadable fields as confirmed, or recommending medication changes.
-* 🔑 **Bring your own key:** Users can save their own Gemini key. It is checked with Google, encrypted with AES-256-GCM (bound to the user id), and never returned by any endpoint. Requests use the user's key first, then the shared key within `SHARED_AI_DAILY_LIMIT` per person per day. If a model is over quota or overloaded, the next one is tried. See `src/services/geminiService.ts`.
-* ⚡ **ImageKit Storage Integration:** Server-assisted authentication signature generation and Base64 CDN file uploads.
-* 🗄️ **MongoDB & Mongoose:** `prescription` / `test_report` document types (legacy `visit` records supported read-only via `src/scripts/migrateVisitRecords.ts`) with compound indexes, including an `effectiveDate` index for medical-date-first sorting.
-
----
-
-## 🛠️ Technology Stack
-
-* **Runtime & Language:** Node.js, TypeScript, `tsx`
-* **Framework:** Express.js
-* **Database:** MongoDB & Mongoose
-* **AI SDK:** `@google/genai` (Google Gen AI SDK with `gemini-3.6-flash`)
-* **Auth:** Firebase Admin SDK
-* **Storage:** ImageKit Node.js SDK
-
----
-
-## ⚙️ Environment Variables Setup
-
-Create a `.env` file in the root of `MedicoDocs-BE`:
-
-```env
-PORT=5000
-MONGO_URI=mongodb+srv://user:password@cluster.mongodb.net/MedicoDocs
-GEMINI_API_KEY=your_gemini_api_key
-KEY_ENCRYPTION_SECRET=long_random_text_32_characters_or_more
-SHARED_AI_DAILY_LIMIT=30
-FIREBASE_PROJECT_ID=your_firebase_project_id
-FIREBASE_CLIENT_EMAIL=your_firebase_client_email
-FIREBASE_PRIVATE_KEY="your_firebase_private_key"
-IMAGEKIT_PUBLIC_KEY=your_imagekit_public_key
-IMAGEKIT_PRIVATE_KEY=your_imagekit_private_key
-IMAGEKIT_URL_ENDPOINT=your_imagekit_url_endpoint
-```
-
----
-
-## 🚀 Getting Started Locally
+## Run it
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Start development server with live reload
-npm run dev
-
-# 3. Build production bundle
-npm run build
-
-# 4. Run the tests
+cp .env.example .env   # then fill it in
+npm run dev            # http://localhost:5000
 npm test
+npm run build
 ```
 
----
+## Environment variables
 
-## 📡 Key API Endpoints
+| Name | Needed | What it is |
+|---|---|---|
+| `MONGO_URI` | Yes | MongoDB connection string |
+| `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` | Yes | Firebase service account |
+| `IMAGEKIT_PUBLIC_KEY`, `IMAGEKIT_PRIVATE_KEY`, `IMAGEKIT_URL_ENDPOINT` | Yes | Photo storage |
+| `GEMINI_API_KEY` | Yes | The shared AI key |
+| `KEY_ENCRYPTION_SECRET` | Yes | Random text, 32 characters or more. Encrypts the AI keys people save, and decides the admin page's address. Use the same value everywhere that shares a database, and never change it: saved keys would become unreadable. |
+| `ADMIN_EMAILS` | For the admin page | Sign-in emails of the admins, separated by commas |
+| `SHARED_AI_DAILY_LIMIT` | No (30) | Shared AI requests per person per day |
+| `DAILY_UPLOAD_LIMIT` | No (100) | Photo uploads per person per day |
+| `CORS_ORIGIN`, `PORT` | No | Website address and local port |
 
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `POST` | `/api/auth/sync` | Sync Firebase user profile to MongoDB | Yes |
-| `GET` | `/api/records` | Get all user medical records (supports filters & search) | Yes |
-| `POST` | `/api/records` | Create medical record (Visit, Prescription, Test Report) | Yes |
-| `PUT` | `/api/records/:id` | Update medical record | Yes |
-| `DELETE` | `/api/records/:id` | Delete medical record | Yes |
-| `POST` | `/api/records/analyze-prescription` | Gemini 3.6 Flash AI prescription extraction | Yes |
-| `POST` | `/api/records/analyze-test-report` | Gemini 3.6 Flash AI test report extraction | Yes |
-| `POST` | `/api/records/upload-image` | Upload image to ImageKit CDN | Yes |
-| `POST` | `/api/assistant/stream` | Same assistant, streamed as one JSON object per line | Yes |
-| `GET` | `/api/settings/ai` | Key status (last 4 characters only) and today's usage | Yes |
-| `PUT` / `DELETE` | `/api/settings/ai-key` | Save or remove the user's own Gemini key | Yes |
-| `POST` | `/api/assistant/chat` | AI Medical Assistant — answers questions grounded in the user's own records only | Yes |
+Make a secret with:
 
----
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
+```
 
-## 🧰 One-off Scripts
+## The admin page
 
-* `npx tsx src/scripts/migrateVisitRecords.ts` — reclassifies legacy `documentType: 'visit'` records into `prescription`/`test_report` and backfills `effectiveDate`. Dry-run by default; pass `--commit` to write. Not run automatically.
+It has no fixed address. An admin signs in to the website as usual and finds the link in Settings. The address only keeps the page out of sight: every admin request is also checked against `ADMIN_EMAILS`, and the email must be verified.
 
----
+## Main endpoints
 
-## 👤 Developer & Contact Information
+All need a Firebase token.
 
-* **Developer:** ABD
-* **GitHub Profile:** [https://github.com/abdnimit1203](https://github.com/abdnimit1203)
-* **Repository:** [https://github.com/abdnimit1203/MedicoDocs-BE](https://github.com/abdnimit1203/MedicoDocs-BE)
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/api/auth/sync` | Save the signed-in person |
+| `GET` `POST` | `/api/records` | List or add records |
+| `GET` `PUT` `DELETE` | `/api/records/:id` | One record |
+| `POST` | `/api/records/upload-image` | Upload a photo |
+| `DELETE` | `/api/records/photos` | Delete photos, keep the typed text |
+| `POST` | `/api/records/analyze-prescription`, `/analyze-test-report` | Read a photo |
+| `POST` | `/api/assistant/stream` | AI chat, one JSON object per line |
+| `POST` | `/api/medicines/lookup` | Generic names for brand names |
+| `GET` | `/api/settings/ai` | Key status and today's use |
+| `PUT` `DELETE` | `/api/settings/ai-key` | Save or remove an own key |
+| `GET` | `/api/account/storage` | Space taken by photos |
+| `POST` | `/api/account/notice/answer` | Answer an admin's message |
+| | `/api/admin/*` | Admins only |
+
+## Deploy
+
+On Vercel, set the variables above, then deploy this API before the website.
+
+`src/scripts/migrateVisitRecords.ts` is a one-off script for old "visit" records. It only reports unless you pass `--commit`.
+
+## Author
+
+[Abdullah Ibne Ali](https://abdullah-ibne-ali.vercel.app), [@abdnimit1203](https://github.com/abdnimit1203)

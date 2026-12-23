@@ -67,6 +67,7 @@ export async function listAccounts(only?: string) {
   return users.map((u) => {
     const records = recordsOf.get(u.firebaseUid);
     const usage = usageOf.get(u.firebaseUid) ?? [];
+    const limit = u.aiLimit ?? env.SHARED_AI_DAILY_LIMIT;
     const now = usage.find((r) => r.day === today);
     const numbers = {
       records: records?.records ?? 0,
@@ -75,7 +76,7 @@ export async function listAccounts(only?: string) {
       photoBytes: u.photoBytes ?? 0,
       uploadsToday: now?.uploads ?? 0,
       aiToday: (now?.shared ?? 0) + (now?.own ?? 0),
-      daysAtLimit: usage.filter((r) => r.shared >= env.SHARED_AI_DAILY_LIMIT).length,
+      daysAtLimit: limit ? usage.filter((r) => r.shared >= limit).length : 0,
     };
     const lastSeen = [u.lastActiveAt, records?.lastAt].filter(Boolean).map((d) => new Date(d).getTime());
     return {
@@ -87,7 +88,8 @@ export async function listAccounts(only?: string) {
       lastActiveAt: lastSeen.length ? new Date(Math.max(...lastSeen)) : null,
       blocked: u.status === 'blocked',
       blockReason: u.blockReason ?? '',
-      warning: u.warning?.message ? u.warning : null,
+      notice: u.notice?.message ? u.notice : null,
+      aiLimit: u.aiLimit ?? null,
       ...numbers,
       recordBytes: records?.bytes ?? 0,
       photosCountedAt: u.photosCountedAt ?? null,

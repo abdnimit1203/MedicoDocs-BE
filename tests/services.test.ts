@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { env } from '../src/config/env';
 import { isAdmin } from '../src/middlewares/auth';
 import { recentDays, warningSigns } from '../src/services/adminStats';
-import { isPhoto } from '../src/services/imageStore';
+import { adminPath, isAdminPath } from '../src/services/adminDoor';
+import { isPhoto, ownPhotoName } from '../src/services/imageStore';
 import { isOwnImageUrl } from '../src/services/aiService';
 import { prepareChat, startStream } from '../src/services/assistantService';
 import { chatModels, classifyGeminiError, isDailyQuotaError, markBusy, quietFirst, quotaDay, quotaResetsAt } from '../src/services/geminiService';
@@ -157,4 +158,29 @@ test('uploads take photos only, and the model choice cannot be made up', () => {
   for (const bad of ['https://evil.example/a.jpg', 'data:text/html;base64,AAAA', 'data:image/svg+xml;base64,AAAA', 42, undefined]) assert.equal(isPhoto(bad), false);
   assert.equal(chatModels('gemini-3.6-flash')[0], 'gemini-3.6-flash');
   assert.deepEqual(chatModels('expensive-model'), chatModels(undefined));
+});
+
+test('the admin address is long, steady and only matches itself', () => {
+  const path = adminPath()!;
+  assert.match(path, /^[0-9a-f]{24}$/);
+  assert.equal(adminPath(), path);
+  assert.equal(isAdminPath(path), true);
+  for (const bad of ['', 'admin', path.slice(1), `${path}0`, path.replace(/.$/, (c) => (c === '0' ? '1' : '0')), 'é'.repeat(24)]) {
+    assert.equal(isAdminPath(bad), false, bad);
+  }
+});
+
+test('only photos in the person’s own folder can be deleted', () => {
+  const at = 'https://ik.imagekit.io/demo';
+  assert.equal(ownPhotoName(`${at}/medicodocs/user_a/document_1.webp`, 'a', at), 'document_1.webp');
+  for (const bad of [
+    `${at}/medicodocs/user_b/document_1.webp`,
+    `${at}/medicodocs/user_a/../user_b/x.jpg`,
+    `${at}/medicodocs/user_a/%2e%2e/x.jpg`,
+    `${at}/medicodocs/user_a/`,
+    'https://evil.com/medicodocs/user_a/x.jpg',
+    undefined,
+  ]) {
+    assert.equal(ownPhotoName(bad, 'a', at), null, String(bad));
+  }
 });

@@ -4,7 +4,8 @@ import { isAdmin, requireAuth } from '../middlewares/auth';
 import { AdminAction, IAdminAction } from '../models/AdminAction';
 import { User } from '../models/User';
 import { aiByDay, listAccounts } from '../services/adminStats';
-import { measurePhotos } from '../services/imageStore';
+import { isAdminPath } from '../services/adminDoor';
+import { recountPhotos } from '../services/imageStore';
 
 const router = Router();
 
@@ -12,6 +13,11 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   if (isAdmin(req.user)) return next();
   res.status(403).json({ success: false, error: { message: 'This page is only for the MedicoDocs admin.' } });
 }
+
+/** GET /api/admin/door/:path: tells the website whether an address is the admin page. */
+router.get('/door/:path', (req: Request, res: Response) => {
+  res.status(isAdminPath(req.params.path) ? 204 : 404).end();
+});
 
 router.use(requireAuth, requireAdmin);
 
@@ -57,22 +63,31 @@ function readText(req: Request, res: Response, what: string): string | null {
   return null;
 }
 
-/** Changes an account and writes down who did it. Admins can't be warned or blocked. */
+/** Changes an account and writes down who did it. Admins can't be blocked or limited. */
 async function change(req: Request, res: Response, action: IAdminAction['action'], update: object, note = '') {
   const user = await User.findOne({ firebaseUid: req.params.uid });
   if (!user) return fail(res, 404, 'That account no longer exists.');
-  if (env.ADMIN_EMAILS.includes((user.email || '').toLowerCase())) return fail(res, 400, 'This is an admin account, so it cannot be warned or blocked.');
+  if (env.ADMIN_EMAILS.includes((user.email || '').toLowerCase())) return fail(res, 400, 'This is an admin account, so it cannot be changed here.');
   await AdminAction.create({ userId: user.firebaseUid, admin: req.user!.email, action, note });
   await User.updateOne({ _id: user._id }, update);
   await sendAccount(res, user.firebaseUid);
 }
 
-router.post('/users/:uid/warn', handle(async (req, res) => {
-  const message = readText(req, res, 'warning');
-  if (message) await change(req, res, 'warn', { $set: { warning: { message, sentAt: new Date(), seenAt: null } } }, message);
+/** A message or warning. It stays on top of the person's app until they answer yes or no. */
+router.post('/users/:uid/notice', handle(async (req, res) => {
+  const kind = req.body?.kind === 'warning' ? 'warning' : 'message';
+  const message = readText(req, res, kind);
+  if (message) await change(req, res, kind, { $set: { notice: { kind, message, sentAt: new Date(), answer: null } } }, message);
 }));
 
-router.delete('/users/:uid/warn', handle((req, res) => change(req, res, 'clear_warning', { $unset: { warning: 1 } })));
+router.delete('/users/:uid/notice', handle((req, res) => change(req, res, 'take_back', { $unset: { notice: 1 } })));
+
+/** Shared AI requests per day for one person. null puts back the normal limit; 0 leaves only their own key. */
+router.put('/users/:uid/ai-limit', handle(async (req, res) => {
+  const limit = req.body?.limit ?? null;
+  if (limit !== null && !(Number.isInteger(limit) && limit >= 0 && limit <= 1000)) return fail(res, 400, 'Please give a whole number from 0 to 1000.');
+  await change(req, res, 'ai_limit', { $set: { aiLimit: limit } }, limit === null ? 'Normal limit' : `${limit} a day`);
+}));
 
 router.post('/users/:uid/block', handle(async (req, res) => {
   const message = readText(req, res, 'reason');
@@ -85,8 +100,7 @@ router.delete('/users/:uid/block', handle((req, res) => change(req, res, 'unbloc
 router.post('/users/:uid/photos', handle(async (req, res) => {
   const { uid } = req.params;
   if (!(await User.exists({ firebaseUid: uid }))) return fail(res, 404, 'That account no longer exists.');
-  const { count, bytes } = await measurePhotos(uid);
-  await User.updateOne({ firebaseUid: uid }, { photoCount: count, photoBytes: bytes, photosCountedAt: new Date() });
+  await recountPhotos(uid);
   await sendAccount(res, uid);
 }));
 
