@@ -14,39 +14,16 @@ router.post('/sync', requireAuth, async (req: Request, res: Response): Promise<v
     const email = req.user!.email || '';
     const { displayName, photoURL, provider } = req.body;
 
-    let user = await User.findOne({ firebaseUid });
-
-    if (!user) {
-      user = new User({
-        firebaseUid,
-        email,
-        displayName: displayName || req.user!.name || '',
-        photoURL: photoURL || '',
-        provider: provider || 'password',
-      });
-      await user.save();
-    } else {
-      let updated = false;
-      if (email && user.email !== email) {
-        user.email = email;
-        updated = true;
-      }
-      if (displayName && user.displayName !== displayName) {
-        user.displayName = displayName;
-        updated = true;
-      }
-      if (photoURL && user.photoURL !== photoURL) {
-        user.photoURL = photoURL;
-        updated = true;
-      }
-      if (provider && user.provider !== provider) {
-        user.provider = provider;
-        updated = true;
-      }
-      if (updated) {
-        await user.save();
-      }
-    }
+    // One atomic upsert: the app syncs twice right after sign-up, and a separate
+    // find-then-create let the second request fail on the unique index.
+    const update = Object.fromEntries(
+      Object.entries({ email, displayName: displayName || '', photoURL, provider }).filter(([, value]) => typeof value === 'string' && value)
+    );
+    const user = await User.findOneAndUpdate(
+      { firebaseUid },
+      { $set: update },
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
 
     res.status(200).json({
       success: true,

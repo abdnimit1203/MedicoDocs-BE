@@ -1,7 +1,16 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middlewares/auth';
 import { MedicalRecord } from '../models/MedicalRecord';
-import { answerMedicalQuestion } from '../services/assistantService';
+import {
+  answerMedicalQuestion,
+  AnswerLanguage,
+  IChatRequest,
+  IChatTurn,
+  IPreparedChat,
+  prepareChat,
+  streamAnswer,
+} from '../services/assistantService';
+import { sendAiError } from '../services/geminiService';
 
 const router = Router();
 
@@ -9,53 +18,92 @@ const router = Router();
 router.use(requireAuth);
 
 const MAX_MESSAGE_LENGTH = 2000;
+const MAX_HISTORY_TURNS = 8;
+const MAX_HISTORY_TEXT = 3000;
+
+function parseHistory(value: unknown): IChatTurn[] {
+  if (!Array.isArray(value)) return [];
+  const turns = value
+    .filter((t) => (t?.role === 'user' || t?.role === 'assistant') && typeof t.text === 'string' && t.text.trim())
+    .slice(-MAX_HISTORY_TURNS)
+    .map((t) => ({ role: t.role, text: t.text.slice(0, MAX_HISTORY_TEXT) }));
+  // Gemini expects a conversation to open with the user.
+  while (turns.length > 0 && turns[0].role !== 'user') turns.shift();
+  return turns;
+}
+
+/** Validates the body and loads this user's records. Answers the request itself when invalid. */
+async function readChat(req: Request, res: Response): Promise<IPreparedChat | null> {
+  const { message, history, language, patientName } = req.body ?? {};
+  const question = typeof message === 'string' ? message.trim() : '';
+  if (!question || question.length > MAX_MESSAGE_LENGTH) {
+    res.status(400).json({
+      success: false,
+      error: { message: question ? `Please keep the question under ${MAX_MESSAGE_LENGTH} characters.` : 'Please type a question.' },
+    });
+    return null;
+  }
+
+  // Scoped strictly to the authenticated user — identical isolation pattern to /api/records.
+  const filter: { userId: string; patientName?: string } = { userId: req.user!.uid };
+  if (typeof patientName === 'string' && patientName) filter.patientName = patientName;
+  const records = await MedicalRecord.find(filter).sort({ effectiveDate: -1, createdAt: -1 }).lean();
+
+  const request: IChatRequest = {
+    question,
+    history: parseHistory(history),
+    language: (['bn', 'en'].includes(language) ? language : 'auto') as AnswerLanguage,
+  };
+  return prepareChat(request, records);
+}
 
 /**
- * POST /api/assistant/chat
- * AI Medical Assistant — answers questions grounded ONLY in the authenticated
- * user's own stored MedicalRecord documents. No chat history is persisted;
- * context is re-fetched and re-assembled from MongoDB on every request.
+ * POST /api/assistant/stream
+ * Answers from the user's own records, streamed as one JSON object per line:
+ *   {type:'meta', sources, people, recordCount} → {type:'delta', text}… → {type:'done', keySource}
+ * Nothing about the conversation is stored on the server.
  */
+router.post('/stream', async (req: Request, res: Response): Promise<void> => {
+  const abort = new AbortController();
+  res.on('close', () => abort.abort());
+
+  try {
+    const chat = await readChat(req, res);
+    if (!chat) return;
+
+    const { result: stream, keySource } = await streamAnswer(req.user!.uid, chat, abort.signal);
+
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    const send = (event: object) => res.write(`${JSON.stringify(event)}\n`);
+
+    send({ type: 'meta', sources: chat.sources, people: chat.aliases, recordCount: chat.recordCount });
+    for await (const chunk of stream) {
+      if (chunk.text) send({ type: 'delta', text: chunk.text });
+    }
+    send({ type: 'done', keySource });
+    res.end();
+  } catch (error: any) {
+    if (abort.signal.aborted) return; // The user pressed stop or closed the page.
+    if (!res.headersSent) return sendAiError(res, error);
+    console.error('[AI] Stream interrupted:', error?.status ?? 'none');
+    res.end(`${JSON.stringify({ type: 'error', message: 'The answer was cut off. Please try again.' })}\n`);
+  }
+});
+
+/** POST /api/assistant/chat — the same answer in one piece, kept for older app versions. */
 router.post('/chat', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user!.uid;
-    const { message } = req.body;
-
-    if (!message || typeof message !== 'string' || !message.trim()) {
-      res.status(400).json({
-        success: false,
-        error: { message: 'A non-empty message is required.' },
-      });
-      return;
-    }
-
-    if (message.length > MAX_MESSAGE_LENGTH) {
-      res.status(400).json({
-        success: false,
-        error: { message: `Message is too long (max ${MAX_MESSAGE_LENGTH} characters).` },
-      });
-      return;
-    }
-
-    // Scoped strictly to the authenticated user — identical isolation pattern to /api/records.
-    const records = await MedicalRecord.find({ userId }).sort({ effectiveDate: -1, createdAt: -1 }).lean();
-
-    const result = await answerMedicalQuestion(message.trim(), records);
-
+    const chat = await readChat(req, res);
+    if (!chat) return;
+    const answer = await answerMedicalQuestion(req.user!.uid, chat);
     res.json({
       success: true,
-      data: {
-        answer: result.answer,
-        recordCount: result.recordsAvailable,
-        recordsConsidered: result.recordsConsidered,
-      },
+      data: { answer, recordCount: chat.recordCount, recordsConsidered: chat.sources.length },
     });
   } catch (error: any) {
-    console.error('Assistant chat route error:', error.message || error);
-    res.status(500).json({
-      success: false,
-      error: { message: error.message || 'Failed to get a response from the AI Assistant.' },
-    });
+    sendAiError(res, error);
   }
 });
 

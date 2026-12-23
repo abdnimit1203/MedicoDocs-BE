@@ -18,7 +18,8 @@
 * 🤖 **Gemini AI Intelligence Service:** Powered by Google Gen AI SDK (`@google/genai` with `gemini-3.6-flash`). Features structured JSON schema definitions for:
   * Medical Prescriptions (`analyzePrescriptionImage`) — including a structured `medicines[]` array (name, strength, frequency, duration, instructions)
   * Diagnostic Test Reports (`analyzeTestReportImage`)
-* 💬 **AI Medical Assistant:** `POST /api/assistant/chat` answers natural-language questions (English/Bangla/mixed) grounded **only** in the authenticated user's own stored records. Simple keyword-based relevance scoring selects just the records relevant to each question (with a token/record budget) instead of dumping full history into every prompt — no vector DB, no chat history persisted. Hard safety rules prevent inventing facts, treating uncertain/unreadable fields as confirmed, or recommending medication changes.
+* 💬 **AI Medical Assistant:** `POST /api/assistant/chat` answers natural-language questions (English/Bangla/mixed) grounded **only** in the authenticated user's own stored records. Simple keyword-based relevance scoring selects just the records relevant to each question (with a token/record budget) instead of dumping full history into every prompt — no vector DB, no chat history persisted on the server. Answers stream, cite the record they came from, and saved patient names are replaced with codes before anything goes to Google. Hard safety rules prevent inventing facts, treating uncertain/unreadable fields as confirmed, or recommending medication changes.
+* 🔑 **Bring your own key:** Users can save their own Gemini key. It is checked with Google, encrypted with AES-256-GCM (bound to the user id), and never returned by any endpoint. Requests use the user's key first, then the shared key within `SHARED_AI_DAILY_LIMIT` per person per day. If a model is over quota or overloaded, the next one is tried. See `src/services/geminiService.ts`.
 * ⚡ **ImageKit Storage Integration:** Server-assisted authentication signature generation and Base64 CDN file uploads.
 * 🗄️ **MongoDB & Mongoose:** `prescription` / `test_report` document types (legacy `visit` records supported read-only via `src/scripts/migrateVisitRecords.ts`) with compound indexes, including an `effectiveDate` index for medical-date-first sorting.
 
@@ -41,8 +42,10 @@ Create a `.env` file in the root of `MedicoDocs-BE`:
 
 ```env
 PORT=5000
-MONGODB_URI=mongodb+srv://user:password@cluster.mongodb.net/MedicoDocs
+MONGO_URI=mongodb+srv://user:password@cluster.mongodb.net/MedicoDocs
 GEMINI_API_KEY=your_gemini_api_key
+KEY_ENCRYPTION_SECRET=long_random_text_32_characters_or_more
+SHARED_AI_DAILY_LIMIT=30
 FIREBASE_PROJECT_ID=your_firebase_project_id
 FIREBASE_CLIENT_EMAIL=your_firebase_client_email
 FIREBASE_PRIVATE_KEY="your_firebase_private_key"
@@ -64,6 +67,9 @@ npm run dev
 
 # 3. Build production bundle
 npm run build
+
+# 4. Run the tests
+npm test
 ```
 
 ---
@@ -80,6 +86,9 @@ npm run build
 | `POST` | `/api/records/analyze-prescription` | Gemini 3.6 Flash AI prescription extraction | Yes |
 | `POST` | `/api/records/analyze-test-report` | Gemini 3.6 Flash AI test report extraction | Yes |
 | `POST` | `/api/records/upload-image` | Upload image to ImageKit CDN | Yes |
+| `POST` | `/api/assistant/stream` | Same assistant, streamed as one JSON object per line | Yes |
+| `GET` | `/api/settings/ai` | Key status (last 4 characters only) and today's usage | Yes |
+| `PUT` / `DELETE` | `/api/settings/ai-key` | Save or remove the user's own Gemini key | Yes |
 | `POST` | `/api/assistant/chat` | AI Medical Assistant — answers questions grounded in the user's own records only | Yes |
 
 ---

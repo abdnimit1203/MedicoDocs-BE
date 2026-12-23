@@ -10,6 +10,7 @@ import healthRouter from './routes/health';
 import authRouter from './routes/auth';
 import recordsRouter from './routes/records';
 import assistantRouter from './routes/assistant';
+import settingsRouter from './routes/settings';
 
 const app: Express = express();
 app.set('trust proxy', 1);
@@ -94,6 +95,7 @@ app.use('/api', healthRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/records', recordsRouter);
 app.use('/api/assistant', assistantRouter);
+app.use('/api/settings', settingsRouter);
 
 // Centralized error handling
 app.use(errorHandler);

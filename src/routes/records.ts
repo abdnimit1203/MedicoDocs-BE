@@ -3,6 +3,7 @@ import ImageKit from 'imagekit';
 import { requireAuth } from '../middlewares/auth';
 import { MedicalRecord } from '../models/MedicalRecord';
 import { analyzePrescriptionImage, analyzeTestReportImage } from '../services/aiService';
+import { sendAiError } from '../services/geminiService';
 
 const router = Router();
 
@@ -37,18 +38,14 @@ router.post('/analyze-prescription', async (req: Request, res: Response): Promis
       return;
     }
 
-    const analysisResult = await analyzePrescriptionImage(imageInput);
+    const analysisResult = await analyzePrescriptionImage(req.user!.uid, imageInput);
 
     res.json({
       success: true,
       data: analysisResult,
     });
   } catch (error: any) {
-    console.error('Prescription AI analysis route error:', error.message || error);
-    res.status(500).json({
-      success: false,
-      error: { message: error.message || 'Failed to analyze prescription with Gemini AI.' },
-    });
+    sendAiError(res, error);
   }
 });
 
@@ -69,18 +66,14 @@ router.post('/analyze-test-report', async (req: Request, res: Response): Promise
       return;
     }
 
-    const analysisResult = await analyzeTestReportImage(imageInput);
+    const analysisResult = await analyzeTestReportImage(req.user!.uid, imageInput);
 
     res.json({
       success: true,
       data: analysisResult,
     });
   } catch (error: any) {
-    console.error('Test Report AI analysis route error:', error.message || error);
-    res.status(500).json({
-      success: false,
-      error: { message: error.message || 'Failed to analyze test report with Gemini AI.' },
-    });
+    sendAiError(res, error);
   }
 });
 
@@ -290,7 +283,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     }
 
     if (search) {
-      const searchRegex = new RegExp(String(search).trim(), 'i');
+      const searchRegex = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$or = [
         { patientName: searchRegex },
         { doctorName: searchRegex },
@@ -300,6 +293,8 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
         { category: searchRegex },
         { testName: searchRegex },
         { labName: searchRegex },
+        { 'medicines.name': searchRegex },
+        { 'testResults.parameter': searchRegex },
       ];
     }
 

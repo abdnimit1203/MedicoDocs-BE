@@ -1,5 +1,6 @@
-import { GoogleGenAI, Type, Schema } from '@google/genai';
+import { Type, Schema } from '@google/genai';
 import { env } from '../config/env';
+import { AiError, runGemini, SCAN_MODELS } from './geminiService';
 
 export interface IExtractedMedicine {
   name: string;
@@ -66,7 +67,8 @@ const prescriptionSchema: Schema = {
           duration: { type: Type.STRING, description: "Duration (e.g. 5 days, 1 month, 7 days)" },
           instructions: { type: Type.STRING, description: "Special instructions (e.g. After food, Before bedtime)" },
         },
-        required: ['name'],
+        // Every field is required so a dose that is on the paper can't be silently skipped.
+        required: ['name', 'strength', 'frequency', 'duration', 'instructions'],
       },
     },
     confidenceScore: { type: Type.NUMBER, description: "Overall confidence score between 0.0 and 1.0" },
@@ -100,7 +102,7 @@ const testReportSchema: Schema = {
           referenceRange: { type: Type.STRING, description: "Normal reference range (e.g., 12.0 - 16.0)" },
           flag: { type: Type.STRING, description: "Indicator: NORMAL, HIGH, LOW, or ABNORMAL" },
         },
-        required: ['parameter', 'value'],
+        required: ['parameter', 'value', 'unit', 'referenceRange', 'flag'],
       },
     },
     confidenceScore: { type: Type.NUMBER, description: "Overall confidence score between 0.0 and 1.0" },
@@ -113,151 +115,97 @@ const testReportSchema: Schema = {
   required: ['testResults', 'confidenceScore', 'uncertainFields'],
 };
 
-async function processImageInput(imageInput: string): Promise<{ mimeType: string; base64Data: string }> {
-  let mimeType = 'image/jpeg';
-  let base64Data = '';
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 
-  if (imageInput.startsWith('data:')) {
-    const parts = imageInput.split(';base64,');
-    mimeType = parts[0].replace('data:', '');
-    base64Data = parts[1];
-  } else if (imageInput.startsWith('http://') || imageInput.startsWith('https://')) {
-    const response = await fetch(imageInput);
-    if (!response.ok) {
-      throw new Error(`Failed to fetch image from CDN (HTTP ${response.status}).`);
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    base64Data = buffer.toString('base64');
+const badImage = (message: string) => new AiError('AI_FAILED', message, 400);
 
-    const contentType = response.headers.get('content-type');
-    if (contentType) mimeType = contentType;
-  } else {
-    base64Data = imageInput;
+/** Only images in our own ImageKit library may be fetched; anything else is a way into the server's network. */
+export function isOwnImageUrl(value: string, endpoint = env.IMAGEKIT_URL_ENDPOINT): boolean {
+  try {
+    const url = new URL(value);
+    const base = new URL(endpoint);
+    const basePath = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
+    return url.protocol === 'https:' && url.host === base.host && !url.username && url.pathname.startsWith(basePath);
+  } catch {
+    return false;
   }
-
-  return { mimeType, base64Data };
 }
 
-export async function analyzePrescriptionImage(
-  imageInput: string
-): Promise<IPrescriptionAnalysisResult> {
-  const apiKey = env.GEMINI_API_KEY || process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('Gemini API key is not configured on the server. Please check GEMINI_API_KEY in .env.');
+async function processImageInput(imageInput: unknown): Promise<{ mimeType: string; data: string }> {
+  if (typeof imageInput !== 'string') throw badImage('No readable image was sent.');
+
+  const inline = /^data:(image\/[a-z.+-]+);base64,(.+)$/is.exec(imageInput);
+  if (inline) return { mimeType: inline[1], data: inline[2] };
+
+  if (!isOwnImageUrl(imageInput)) throw badImage('Please upload the document image to MedicoDocs first.');
+
+  const response = await fetch(imageInput, { redirect: 'error', signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) throw badImage(`The saved image could not be opened (HTTP ${response.status}).`);
+  const mimeType = response.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!mimeType.startsWith('image/') || buffer.length > MAX_IMAGE_BYTES) {
+    throw badImage('This file is not an image, or it is too large to read.');
   }
+  return { mimeType, data: buffer.toString('base64') };
+}
 
-  const ai = new GoogleGenAI({ apiKey });
-  const { mimeType, base64Data } = await processImageInput(imageInput);
+async function extractFromImage<T extends { confidenceScore: number; uncertainFields: string[] }>(
+  userId: string,
+  imageInput: unknown,
+  prompt: string,
+  responseSchema: Schema
+): Promise<T> {
+  const inlineData = await processImageInput(imageInput);
+  const { result } = await runGemini(userId, SCAN_MODELS, async (ai, model) => {
+    const response = await ai.models.generateContent({
+      model,
+      contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData }] }],
+      // Temperature 0: copying a document should not be creative.
+      config: { responseMimeType: 'application/json', responseSchema, temperature: 0 },
+    });
+    return JSON.parse(response.text || '') as T;
+  });
+  if (!Array.isArray(result.uncertainFields)) result.uncertainFields = [];
+  if (typeof result.confidenceScore !== 'number') result.confidenceScore = 0;
+  return result;
+}
 
-  const promptText = `You are a high-precision medical prescription document OCR and intelligence parser for MedicoDocs.
+const PRESCRIPTION_PROMPT = `You are a high-precision medical prescription document OCR and intelligence parser for MedicoDocs.
 
 CRITICAL SAFETY & ACCURACY RULES:
 1. Extract ONLY text that is actually visible and readable in this prescription image.
 2. NEVER invent missing medicine names, dosages, or patient info.
 3. NEVER guess unreadable text as fact. If text is unreadable or uncertain, list the field name in 'uncertainFields' and mark the field value as "[Unclear - verify manually]".
 4. NEVER recommend new medicines, treatments, or alter the doctor's original prescription.
-5. Extract all visible prescribed medicines with their exact name, dosage/strength, frequency, duration, and instructions.
+5. Extract all visible prescribed medicines, one entry per medicine line on the paper, in the same order. Never list the same line twice. The dose schedule is often on the line below the name.
+   - name: only the medicine name with its form, e.g. "Tab. Napa".
+   - strength: only the amount and unit, e.g. "500 mg".
+   - frequency: copy the schedule as written, e.g. "1+0+1".
+   - duration and instructions: as written, e.g. "7 days", "after food".
+   If a detail is not on the paper, use an empty string. If it is there but you cannot read it, use "[Unclear - verify manually]".
 6. Extract doctor name, specialty, clinic/hospital, dates, and clinical notes/diagnosis.
 
 Parse the image and return the structured JSON data strictly matching the requested schema.`;
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: promptText },
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: prescriptionSchema,
-      },
-    });
-
-    const responseText = response.text;
-    if (!responseText) throw new Error('Gemini API returned an empty response.');
-
-    const parsedData: IPrescriptionAnalysisResult = JSON.parse(responseText);
-
-    if (!Array.isArray(parsedData.medicines)) parsedData.medicines = [];
-    if (!Array.isArray(parsedData.uncertainFields)) parsedData.uncertainFields = [];
-    if (typeof parsedData.confidenceScore !== 'number') parsedData.confidenceScore = 0.85;
-
-    return parsedData;
-  } catch (error: any) {
-    console.error('Gemini AI Prescription Error:', error.message || error);
-    throw new Error(`Prescription analysis failed: ${error.message || 'Unknown error'}`);
-  }
-}
-
-export async function analyzeTestReportImage(
-  imageInput: string
-): Promise<ITestReportAnalysisResult> {
-  const apiKey = env.GEMINI_API_KEY || process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('Gemini API key is not configured on the server. Please check GEMINI_API_KEY in .env.');
-  }
-
-  const ai = new GoogleGenAI({ apiKey });
-  const { mimeType, base64Data } = await processImageInput(imageInput);
-
-  const promptText = `You are an expert diagnostic test report OCR and laboratory intelligence parser for MedicoDocs.
+const TEST_REPORT_PROMPT = `You are an expert diagnostic test report OCR and laboratory intelligence parser for MedicoDocs.
 
 CRITICAL SAFETY & ACCURACY RULES:
 1. Extract ONLY measurement parameters, values, reference ranges, and lab info actually visible in this diagnostic report.
 2. NEVER invent missing test values or reference ranges.
 3. NEVER guess unreadable test names or numbers as fact. Mark uncertain fields in 'uncertainFields'.
 4. Extract test name (e.g. Complete Blood Count, Lipid Profile, Thyroid Test), lab/hospital name, report date, and summary findings.
-5. Extract individual test parameters with their measured value, unit, reference range, and flag (NORMAL, HIGH, LOW, or ABNORMAL).
+5. Extract individual test parameters with their measured value, unit, reference range, and flag (NORMAL, HIGH, LOW, or ABNORMAL). One entry per line of the report, never repeated. Use an empty string for a detail that is not printed.
 
 Parse the image and return the structured JSON data strictly matching the requested schema.`;
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: promptText },
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: testReportSchema,
-      },
-    });
+export async function analyzePrescriptionImage(userId: string, image: unknown): Promise<IPrescriptionAnalysisResult> {
+  const data = await extractFromImage<IPrescriptionAnalysisResult>(userId, image, PRESCRIPTION_PROMPT, prescriptionSchema);
+  if (!Array.isArray(data.medicines)) data.medicines = [];
+  return data;
+}
 
-    const responseText = response.text;
-    if (!responseText) throw new Error('Gemini API returned an empty response.');
-
-    const parsedData: ITestReportAnalysisResult = JSON.parse(responseText);
-
-    if (!Array.isArray(parsedData.testResults)) parsedData.testResults = [];
-    if (!Array.isArray(parsedData.uncertainFields)) parsedData.uncertainFields = [];
-    if (typeof parsedData.confidenceScore !== 'number') parsedData.confidenceScore = 0.85;
-
-    return parsedData;
-  } catch (error: any) {
-    console.error('Gemini AI Test Report Error:', error.message || error);
-    throw new Error(`Test report analysis failed: ${error.message || 'Unknown error'}`);
-  }
+export async function analyzeTestReportImage(userId: string, image: unknown): Promise<ITestReportAnalysisResult> {
+  const data = await extractFromImage<ITestReportAnalysisResult>(userId, image, TEST_REPORT_PROMPT, testReportSchema);
+  if (!Array.isArray(data.testResults)) data.testResults = [];
+  return data;
 }
