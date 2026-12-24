@@ -38,6 +38,11 @@ export async function connectDB(): Promise<typeof mongoose> {
     const opts = {
       bufferCommands: false,
       dbName: 'MedicoDocs', // Target exact case-sensitive database name: MedicoDocs
+      // Vercel runs many copies of this server and the free database allows 500
+      // connections in all, so each copy may open 10 (the default is 100).
+      // Extra queries wait for a free one. Unused ones close after a minute.
+      maxPoolSize: 10,
+      maxIdleTimeMS: 60_000,
     };
 
     cached.promise = mongoose
